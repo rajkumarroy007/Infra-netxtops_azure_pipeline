@@ -1,1 +1,382 @@
-git status
+trigger:
+  branches:
+    include:
+      - main
+  paths:
+    include:
+      - environment/dev/**
+      - modules/**
+      - environment/nextops-pipeline.yaml
+
+pool:
+  vmImage: 'ubuntu-latest'
+  # To use a self-hosted agent pool instead, comment vmImage above and uncomment below:
+  # name: '<your-agent-pool-name>'
+
+parameters:
+  - name: environment
+    displayName: 'Environment to deploy'
+    type: string
+    default: 'dev'
+    values:
+      - dev
+      - qa
+      - prod
+
+  - name: runCheckov
+    displayName: 'Run Checkov'
+    type: boolean
+    default: true
+
+  - name: runKics
+    displayName: 'Run KICS'
+    type: boolean
+    default: true
+
+  - name: runTrivy
+    displayName: 'Run Trivy'
+    type: boolean
+    default: true
+
+  - name: runTflint
+    displayName: 'Run TFLint'
+    type: boolean
+    default: true
+
+  - name: action
+    displayName: 'Terraform Action'
+    type: string
+    default: 'apply'
+    values:
+      - plan
+      - apply
+      - destroy
+
+  - name: serviceConnection
+    displayName: 'Azure Service Connection Name'
+    type: string
+    default: 'rajkumar-service-application1'
+
+  - name: backendResourceGroup
+    displayName: 'Backend Resource Group'
+    type: string
+    default: 'rg-devopsinsiders'
+
+  - name: backendStorageAccount
+    displayName: 'Backend Storage Account'
+    type: string
+    default: 'distore7584321'
+
+  - name: backendContainer
+    displayName: 'Backend Container Name'
+    type: string
+    default: 'tfstate'
+
+  - name: terraformVersion
+    displayName: 'Terraform Version'
+    type: string
+    default: 'latest'
+
+  - name: failOnSecurityIssues
+    displayName: 'Fail Pipeline on Security Findings'
+    type: boolean
+    default: false
+    # Best practice: set to true after resolving baseline findings (e.g., hardcoded passwords, NSGs).
+
+variables:
+  workingDirectory: '$(System.DefaultWorkingDirectory)/environment/${{ parameters.environment }}'
+  backendKey: '${{ parameters.environment }}.terraform.tfstate'
+  securityReportDir: '$(Build.ArtifactStagingDirectory)/security-reports'
+
+stages:
+  - stage: Validate
+    displayName: 'Format, Init & Validate (${{ parameters.environment }})'
+    jobs:
+      - job: TerraformValidate
+        displayName: 'Terraform Format, Init and Validate'
+        timeoutInMinutes: 15
+        steps:
+          - checkout: self
+            fetchDepth: 1
+            persistCredentials: false
+
+          - task: TerraformInstaller@1
+            displayName: 'Install Terraform'
+            inputs:
+              terraformVersion: '${{ parameters.terraformVersion }}'
+
+          - bash: |
+              set -euo pipefail
+              terraform fmt -check -recursive -diff
+            displayName: 'Terraform Format Check'
+            workingDirectory: '$(System.DefaultWorkingDirectory)'
+
+          - task: TerraformTaskV4@4
+            displayName: 'Terraform Init'
+            inputs:
+              provider: 'azurerm'
+              command: 'init'
+              workingDirectory: '$(workingDirectory)'
+              backendServiceArm: '${{ parameters.serviceConnection }}'
+              backendAzureRmResourceGroupName: '${{ parameters.backendResourceGroup }}'
+              backendAzureRmStorageAccountName: '${{ parameters.backendStorageAccount }}'
+              backendAzureRmContainerName: '${{ parameters.backendContainer }}'
+              backendAzureRmKey: '$(backendKey)'
+
+          - task: TerraformTaskV4@4
+            displayName: 'Terraform Validate'
+            inputs:
+              provider: 'azurerm'
+              command: 'validate'
+              workingDirectory: '$(workingDirectory)'
+
+  - stage: SecurityScan
+    displayName: 'Security Scans (${{ parameters.environment }})'
+    dependsOn: []
+    condition: or(eq('${{ parameters.runCheckov }}', 'true'), eq('${{ parameters.runKics }}', 'true'), eq('${{ parameters.runTrivy }}', 'true'), eq('${{ parameters.runTflint }}', 'true'))
+    jobs:
+      - job: SecurityTools
+        displayName: 'Checkov, KICS, Trivy & TFLint'
+        timeoutInMinutes: 25
+        steps:
+          - checkout: self
+            fetchDepth: 1
+            persistCredentials: false
+
+          - bash: |
+              set -euo pipefail
+              mkdir -p "$(securityReportDir)"
+              chmod a+rwx "$(securityReportDir)"
+            displayName: 'Prepare Security Report Directory'
+
+          # 1. Checkov - IaC security & compliance (installed in venv for Ubuntu 24.04 compatibility)
+          - bash: |
+              set -euo pipefail
+              python3 -m venv /tmp/checkov-venv
+              source /tmp/checkov-venv/bin/activate
+              pip install --upgrade pip checkov
+              checkov --version
+              SOFT_FAIL_FLAG=""
+              if [ "${{ parameters.failOnSecurityIssues }}" != "True" ]; then
+                SOFT_FAIL_FLAG="--soft-fail"
+              fi
+              checkov -d . \
+                --framework terraform \
+                --output cli --output junitxml \
+                --output-file-path "console,$(securityReportDir)" \
+                --compact \
+                ${SOFT_FAIL_FLAG}
+            displayName: 'Run Checkov'
+            condition: and(succeededOrFailed(), eq('${{ parameters.runCheckov }}', 'true'))
+            workingDirectory: '$(System.DefaultWorkingDirectory)'
+
+          # 2. KICS - Keeping Infrastructure as Code Secure (Checkmarx)
+          - bash: |
+              set -euo pipefail
+              IGNORE_EXIT="results"
+              if [ "${{ parameters.failOnSecurityIssues }}" = "True" ]; then
+                IGNORE_EXIT="none"
+              fi
+              docker run --rm \
+                -v "$(System.DefaultWorkingDirectory):/path" \
+                -v "$(securityReportDir):/output" \
+                checkmarx/kics:latest scan \
+                -p /path \
+                --type Terraform \
+                --report-formats json \
+                -o /output \
+                --output-name "kics-report" \
+                --ignore-on-exit "${IGNORE_EXIT}" \
+                --no-progress
+            displayName: 'Run KICS'
+            condition: and(succeededOrFailed(), eq('${{ parameters.runKics }}', 'true'))
+            workingDirectory: '$(System.DefaultWorkingDirectory)'
+
+          # 3. Trivy - IaC misconfigurations (modern replacement for tfsec)
+          - bash: |
+              set -euo pipefail
+              curl -sfL https://raw.githubusercontent.com/aquasecurity/trivy/main/contrib/install.sh | sudo sh -s -- -b /usr/local/bin
+              trivy --version
+              EXIT_CODE=0
+              if [ "${{ parameters.failOnSecurityIssues }}" = "True" ]; then
+                EXIT_CODE=1
+              fi
+              trivy config . \
+                --severity HIGH,CRITICAL \
+                --format json \
+                --output "$(securityReportDir)/trivy-iac-report.json" \
+                --exit-code 0
+              trivy config . \
+                --severity HIGH,CRITICAL \
+                --format table \
+                --exit-code "${EXIT_CODE}"
+            displayName: 'Run Trivy'
+            condition: and(succeededOrFailed(), eq('${{ parameters.runTrivy }}', 'true'))
+            workingDirectory: '$(System.DefaultWorkingDirectory)'
+
+          # 4. TFLint - Terraform best-practice & bug linter
+          - bash: |
+              set -euo pipefail
+              curl -sSfL -o /tmp/tflint.zip https://github.com/terraform-linters/tflint/releases/latest/download/tflint_linux_amd64.zip
+              unzip -o /tmp/tflint.zip -d /tmp
+              sudo install -c /tmp/tflint /usr/local/bin/tflint
+              rm -f /tmp/tflint.zip /tmp/tflint
+              tflint --version
+              if [ "${{ parameters.failOnSecurityIssues }}" = "True" ]; then
+                tflint --recursive --format compact
+              else
+                tflint --recursive --format compact || true
+              fi
+            displayName: 'Run TFLint'
+            condition: and(succeededOrFailed(), eq('${{ parameters.runTflint }}', 'true'))
+            workingDirectory: '$(System.DefaultWorkingDirectory)'
+
+          - task: PublishTestResults@2
+            displayName: 'Publish Checkov Results to Tests Tab'
+            condition: and(succeededOrFailed(), eq('${{ parameters.runCheckov }}', 'true'))
+            inputs:
+              testResultsFormat: 'JUnit'
+              testResultsFiles: '$(securityReportDir)/results_junitxml.xml'
+              testRunTitle: 'Checkov IaC Security (${{ parameters.environment }})'
+              failTaskOnFailedTests: ${{ parameters.failOnSecurityIssues }}
+              failTaskOnMissingResultsFile: false
+
+          - task: PublishPipelineArtifact@1
+            displayName: 'Publish Security Scan Reports'
+            condition: succeededOrFailed()
+            inputs:
+              targetPath: '$(securityReportDir)'
+              artifact: 'security-reports-${{ parameters.environment }}'
+
+  - stage: Plan
+    displayName: 'Plan (${{ parameters.environment }})'
+    dependsOn:
+      - Validate
+      - SecurityScan
+    condition: and(in(dependencies.Validate.result, 'Succeeded'), in(dependencies.SecurityScan.result, 'Succeeded', 'Skipped'), ne('${{ parameters.action }}', 'destroy'))
+    jobs:
+      - job: TerraformPlan
+        displayName: 'Terraform Plan'
+        timeoutInMinutes: 15
+        steps:
+          - checkout: self
+            fetchDepth: 1
+            persistCredentials: false
+
+          - task: TerraformInstaller@1
+            displayName: 'Install Terraform'
+            inputs:
+              terraformVersion: '${{ parameters.terraformVersion }}'
+
+          - task: TerraformTaskV4@4
+            displayName: 'Terraform Init'
+            inputs:
+              provider: 'azurerm'
+              command: 'init'
+              workingDirectory: '$(workingDirectory)'
+              backendServiceArm: '${{ parameters.serviceConnection }}'
+              backendAzureRmResourceGroupName: '${{ parameters.backendResourceGroup }}'
+              backendAzureRmStorageAccountName: '${{ parameters.backendStorageAccount }}'
+              backendAzureRmContainerName: '${{ parameters.backendContainer }}'
+              backendAzureRmKey: '$(backendKey)'
+
+          - task: TerraformTaskV4@4
+            displayName: 'Terraform Plan'
+            inputs:
+              provider: 'azurerm'
+              command: 'plan'
+              workingDirectory: '$(workingDirectory)'
+              commandOptions: '-var-file="terraform.tfvars" -out=tfplan'
+              environmentServiceNameAzureRM: '${{ parameters.serviceConnection }}'
+
+          - task: PublishPipelineArtifact@1
+            displayName: 'Publish Terraform Plan Artifact'
+            condition: and(succeeded(), eq('${{ parameters.action }}', 'apply'))
+            inputs:
+              targetPath: '$(workingDirectory)/tfplan'
+              artifact: 'tfplan-${{ parameters.environment }}'
+
+  - stage: Apply
+    displayName: 'Apply (${{ parameters.environment }})'
+    dependsOn: Plan
+    condition: and(succeeded(), eq('${{ parameters.action }}', 'apply'))
+    jobs:
+      - job: TerraformApply
+        displayName: 'Terraform Apply'
+        timeoutInMinutes: 30
+        steps:
+          - checkout: self
+            fetchDepth: 1
+            persistCredentials: false
+
+          - task: TerraformInstaller@1
+            displayName: 'Install Terraform'
+            inputs:
+              terraformVersion: '${{ parameters.terraformVersion }}'
+
+          - task: DownloadPipelineArtifact@2
+            displayName: 'Download Terraform Plan Artifact'
+            inputs:
+              buildType: 'current'
+              artifactName: 'tfplan-${{ parameters.environment }}'
+              targetPath: '$(workingDirectory)'
+
+          - task: TerraformTaskV4@4
+            displayName: 'Terraform Init'
+            inputs:
+              provider: 'azurerm'
+              command: 'init'
+              workingDirectory: '$(workingDirectory)'
+              backendServiceArm: '${{ parameters.serviceConnection }}'
+              backendAzureRmResourceGroupName: '${{ parameters.backendResourceGroup }}'
+              backendAzureRmStorageAccountName: '${{ parameters.backendStorageAccount }}'
+              backendAzureRmContainerName: '${{ parameters.backendContainer }}'
+              backendAzureRmKey: '$(backendKey)'
+
+          - task: TerraformTaskV4@4
+            displayName: 'Terraform Apply (Saved Plan)'
+            inputs:
+              provider: 'azurerm'
+              command: 'apply'
+              workingDirectory: '$(workingDirectory)'
+              commandOptions: 'tfplan'
+              environmentServiceNameAzureRM: '${{ parameters.serviceConnection }}'
+
+  - stage: Destroy
+    displayName: 'Destroy (${{ parameters.environment }})'
+    dependsOn: Validate
+    condition: and(succeeded(), eq('${{ parameters.action }}', 'destroy'))
+    jobs:
+      - job: TerraformDestroy
+        displayName: 'Terraform Destroy'
+        timeoutInMinutes: 30
+        steps:
+          - checkout: self
+            fetchDepth: 1
+            persistCredentials: false
+
+          - task: TerraformInstaller@1
+            displayName: 'Install Terraform'
+            inputs:
+              terraformVersion: '${{ parameters.terraformVersion }}'
+
+          - task: TerraformTaskV4@4
+            displayName: 'Terraform Init'
+            inputs:
+              provider: 'azurerm'
+              command: 'init'
+              workingDirectory: '$(workingDirectory)'
+              backendServiceArm: '${{ parameters.serviceConnection }}'
+              backendAzureRmResourceGroupName: '${{ parameters.backendResourceGroup }}'
+              backendAzureRmStorageAccountName: '${{ parameters.backendStorageAccount }}'
+              backendAzureRmContainerName: '${{ parameters.backendContainer }}'
+              backendAzureRmKey: '$(backendKey)'
+
+          - task: TerraformTaskV4@4
+            displayName: 'Terraform Destroy'
+            inputs:
+              provider: 'azurerm'
+              command: 'destroy'
+              workingDirectory: '$(workingDirectory)'
+              commandOptions: '-auto-approve -var-file="terraform.tfvars"'
+              environmentServiceNameAzureRM: '${{ parameters.serviceConnection }}'

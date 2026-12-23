@@ -1,0 +1,8 @@
+variable "rg_names" {
+  description = "Map of resource groups to create."
+  type = map(object({
+    name     = string
+    location = string
+    tags     = optional(map(string), {})
+  }))
+}
